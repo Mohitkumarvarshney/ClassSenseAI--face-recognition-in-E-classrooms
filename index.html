@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ClassSenseAI — Face Monitor (Python backend)</title>
+<style>
+  :root {
+    --bg: #0a0f1c; --panel: #111a2e; --line: #1e2b47;
+    --blue: #3b6cf6; --green: #3ddc84; --red: #ff5c5c; --text: #e7ecf8; --dim: #8896b3;
+    --mono: 'JetBrains Mono', Consolas, monospace; --sans: 'Inter', sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); }
+  header { padding: 20px 28px; border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 10px; }
+  header h1 { font-size: 17px; margin: 0; } header h1 span { color: var(--blue); }
+  .status { font-family: var(--mono); font-size: 12px; color: var(--dim); }
+  .status.live { color: var(--green); }
+  main { display: grid; grid-template-columns: minmax(0,1.3fr) minmax(280px,0.9fr); gap: 20px; padding: 20px; max-width: 1100px; margin: 0 auto; }
+  @media (max-width: 780px) { main { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+  .video-wrap { position: relative; width: 100%; border-radius: 8px; overflow: hidden; background: #000; aspect-ratio: 4/3; }
+  video, canvas { position: absolute; top:0; left:0; width:100%; height:100%; object-fit: cover; transform: scaleX(-1); }
+  .controls { display: flex; gap: 10px; margin-top: 14px; }
+  button { font-family: var(--sans); font-size: 13px; font-weight: 600; padding: 10px 16px; border-radius: 7px; border: 1px solid #274a9e; background: var(--blue); color: #fff; cursor: pointer; }
+  button.secondary { background: transparent; color: var(--dim); border-color: var(--line); }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+  .stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 14px; }
+  .stat { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
+  .stat .label { font-size: 11px; color: var(--dim); text-transform: uppercase; letter-spacing: .5px; }
+  .stat .value { font-family: var(--mono); font-size: 22px; margin-top: 4px; }
+  .panel h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .6px; color: var(--dim); margin: 0 0 10px; }
+  .log { font-family: var(--mono); font-size: 12px; max-height: 160px; overflow-y: auto; color: var(--dim); }
+  .log div { padding: 3px 0; border-bottom: 1px dashed var(--line); }
+  .log .present { color: var(--green); } .log .absent { color: var(--red); }
+  .note { font-size: 11.5px; color: var(--dim); line-height: 1.5; margin-top: 14px; border-top: 1px solid var(--line); padding-top: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>ClassSense<span>AI</span> · Python backend</h1>
+  <div class="status" id="status">idle</div>
+</header>
+<main>
+  <div class="panel">
+    <div class="video-wrap">
+      <video id="video" muted playsinline></video>
+      <canvas id="overlay"></canvas>
+    </div>
+    <div class="controls">
+      <button id="startBtn">Start monitoring</button>
+      <button id="stopBtn" class="secondary" disabled>Stop</button>
+    </div>
+  </div>
+  <div class="panel">
+    <h2>Session stats</h2>
+    <div class="stat-grid">
+      <div class="stat"><div class="label">Presence</div><div class="value" id="presenceStat">–</div></div>
+      <div class="stat"><div class="label">Attention</div><div class="value" id="attentionStat">–</div></div>
+      <div class="stat"><div class="label">Elapsed</div><div class="value" id="elapsedStat">0s</div></div>
+      <div class="stat"><div class="label">Dominant emotion</div><div class="value" id="emotionStat" style="font-size:16px">–</div></div>
+    </div>
+    <h2>Attendance log</h2>
+    <div class="log" id="log"><div>waiting to start…</div></div>
+    <div class="note">
+      Face detection + head pose: MediaPipe FaceLandmarker. Emotion: a real
+      CNN (FER library, mini-Xception trained on FER-2013) running on the
+      Flask backend. Frames are sent to <code>/api/analyze</code> ~2x/sec —
+      not full video streaming, to keep backend load reasonable.
+    </div>
+  </div>
+</main>
+<script>
+  const video = document.getElementById('video');
+  const canvas = document.getElementById('overlay');
+  const ctx = canvas.getContext('2d');
+  const statusEl = document.getElementById('status');
+  const startBtn = document.getElementById('startBtn');
+  const stopBtn = document.getElementById('stopBtn');
+  const logEl = document.getElementById('log');
+  const presenceStat = document.getElementById('presenceStat');
+  const attentionStat = document.getElementById('attentionStat');
+  const elapsedStat = document.getElementById('elapsedStat');
+  const emotionStat = document.getElementById('emotionStat');
+
+  const captureCanvas = document.createElement('canvas');
+  let analyzeTimer, summaryTimer, loggedEvents = 0, running = false;
+
+  async function sendFrame() {
+    if (!running) return;
+    captureCanvas.width = video.videoWidth;
+    captureCanvas.height = video.videoHeight;
+    captureCanvas.getContext('2d').drawImage(video, 0, 0);
+    const dataUrl = captureCanvas.toDataURL('image/jpeg', 0.7);
+
+    try {
+      const res = await fetch('/api/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image: dataUrl }),
+      });
+      const result = await res.json();
+      drawOverlay(result.faces || []);
+    } catch (e) {
+      console.error('analyze failed', e);
+    }
+  }
+
+  function drawOverlay(faces) {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    faces.forEach((f) => {
+      const color = f.attentive ? '#3ddc84' : '#ff5c5c';
+      ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 2; ctx.font = '13px monospace';
+      const { x, y, w, h } = f.bbox;
+      ctx.strokeRect(x, y, w, h);
+      ctx.fillText(`${f.attentive ? 'attentive' : 'distracted'} · ${f.emotion} (${Math.round(f.emotion_confidence*100)}%)`, x, y > 16 ? y - 6 : y + h + 14);
+    });
+  }
+
+  async function pollSession() {
+    const res = await fetch('/api/session');
+    const s = await res.json();
+    presenceStat.textContent = s.presence_pct + '%';
+    attentionStat.textContent = s.attention_pct + '%';
+    elapsedStat.textContent = s.elapsed_seconds + 's';
+    const emotions = Object.entries(s.emotion_breakdown).sort((a,b) => b[1]-a[1]);
+    emotionStat.textContent = emotions.length ? emotions[0][0] : '–';
+
+    if (s.attendance_log.length > loggedEvents) {
+      s.attendance_log.slice(loggedEvents).forEach((e) => {
+        const div = document.createElement('div');
+        div.className = e.type;
+        div.textContent = `[${new Date(e.t*1000).toLocaleTimeString()}] face ${e.type}`;
+        logEl.prepend(div);
+      });
+      loggedEvents = s.attendance_log.length;
+    }
+  }
+
+  startBtn.addEventListener('click', async () => {
+    startBtn.disabled = true;
+    statusEl.textContent = 'requesting camera…';
+
+    await fetch('/api/session/reset', { method: 'POST' });
+    loggedEvents = 0;
+    logEl.innerHTML = '';
+
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio: false });
+    video.srcObject = stream;
+    await new Promise((res) => (video.onloadedmetadata = res));
+    video.play();
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+
+    running = true;
+    statusEl.textContent = 'live';
+    statusEl.classList.add('live');
+    stopBtn.disabled = false;
+
+    analyzeTimer = setInterval(sendFrame, 500);
+    summaryTimer = setInterval(pollSession, 500);
+  });
+
+  stopBtn.addEventListener('click', () => {
+    running = false;
+    clearInterval(analyzeTimer);
+    clearInterval(summaryTimer);
+    const tracks = video.srcObject?.getTracks?.() || [];
+    tracks.forEach((t) => t.stop());
+    statusEl.textContent = 'stopped';
+    statusEl.classList.remove('live');
+    startBtn.disabled = false;
+    stopBtn.disabled = true;
+  });
+</script>
+</body>
+</html>
